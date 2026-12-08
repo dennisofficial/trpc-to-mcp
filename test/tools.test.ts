@@ -2,7 +2,10 @@ import {
   Client,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
+import {
+  InMemoryTransport,
+  type ServerOptions,
+} from "@modelcontextprotocol/server";
 import { TRPCError, initTRPC } from "@trpc/server";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -13,6 +16,7 @@ import {
   transformMcpProcedure,
   type McpContext,
   type McpMeta,
+  type RegisterTrpcToolsOptions,
 } from "../src";
 import { trpcToMcpHandler } from "../src/adapters/vercel-mcp-adapter";
 
@@ -51,11 +55,34 @@ const appRouter = t.router({
   hidden: t.procedure.query(() => "not a tool"),
 });
 
-async function connect(ctx: McpContext<typeof appRouter>) {
+// Procedures with per-procedure `meta.mcp.outputSchema` overrides.
+const overrideRouter = t.router({
+  plain: mcpProcedure
+    .input(z.object({ id: z.string() }))
+    .output(z.object({ id: z.string() }))
+    .query(({ input }) => input),
+  optOut: t.procedure
+    .meta({ mcp: { enabled: true, outputSchema: false } })
+    .input(z.object({ id: z.string() }))
+    .output(z.object({ id: z.string() }))
+    .query(({ input }) => input),
+  optIn: t.procedure
+    .meta({ mcp: { enabled: true, outputSchema: true } })
+    .input(z.object({ id: z.string() }))
+    .output(z.object({ id: z.string() }))
+    .query(({ input }) => input),
+});
+
+async function connect(
+  ctx: McpContext<typeof appRouter>,
+  options?: ServerOptions & RegisterTrpcToolsOptions,
+  router: typeof appRouter | typeof overrideRouter = appRouter,
+) {
   const server = createMcpServer(
     { name: "test", version: "1.0.0" },
-    appRouter,
+    router,
     ctx,
+    options,
   );
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
@@ -168,6 +195,69 @@ describe("createMcpServer", () => {
       isError: true,
       content: [{ type: "text", text: "Nope" }],
     });
+  });
+});
+
+describe("outputSchema option", () => {
+  it("advertises output schemas by default", async () => {
+    const client = await connect({ userId: null });
+
+    const { tools } = await client.listTools();
+
+    expect(
+      tools.find((tool) => tool.name === "user_rename")?.outputSchema,
+    ).toMatchObject({ type: "object" });
+  });
+
+  it("omits output schemas and structured content when disabled", async () => {
+    const client = await connect({ userId: null }, { outputSchema: false });
+
+    const { tools } = await client.listTools();
+    const result = await client.callTool({
+      name: "user_rename",
+      arguments: { id: "1", name: "Ada" },
+    });
+
+    expect(tools.every((tool) => tool.outputSchema === undefined)).toBe(true);
+    expect(result.content).toEqual([
+      { type: "text", text: JSON.stringify({ id: "1", name: "Ada" }) },
+    ]);
+    expect(result.structuredContent).toBeUndefined();
+  });
+
+  it("lets meta.mcp.outputSchema win over the option per procedure", async () => {
+    const client = await connect(
+      { userId: null },
+      { outputSchema: false },
+      overrideRouter,
+    );
+
+    const { tools } = await client.listTools();
+    const result = await client.callTool({
+      name: "optIn",
+      arguments: { id: "1" },
+    });
+
+    expect(
+      tools.find((tool) => tool.name === "plain")?.outputSchema,
+    ).toBeUndefined();
+    expect(
+      tools.find((tool) => tool.name === "optIn")?.outputSchema,
+    ).toMatchObject({ type: "object" });
+    expect(result.structuredContent).toEqual({ id: "1" });
+  });
+
+  it("lets meta.mcp.outputSchema turn one tool's output schema off", async () => {
+    const client = await connect({ userId: null }, undefined, overrideRouter);
+
+    const { tools } = await client.listTools();
+
+    expect(
+      tools.find((tool) => tool.name === "plain")?.outputSchema,
+    ).toMatchObject({ type: "object" });
+    expect(
+      tools.find((tool) => tool.name === "optOut")?.outputSchema,
+    ).toBeUndefined();
   });
 });
 

@@ -17,6 +17,7 @@ import type {
   McpContextFactory,
   McpMeta,
   McpToolTransform,
+  RegisterTrpcToolsOptions,
 } from "./types";
 
 /** An MCP tool definition built from a tRPC procedure. */
@@ -156,29 +157,52 @@ function advertise(schema: JsonSchema): StandardSchemaWithJSON {
   };
 }
 
+// The per-procedure override of the `outputSchema` option, from
+// `meta.mcp.outputSchema`. tRPC types procedure meta as `unknown`.
+function getOutputSchemaOverride(
+  router: AnyTRPCRouter,
+  path: string,
+): boolean | undefined {
+  const meta = router._def.procedures[path]?._def.meta;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  return (meta as McpMeta | undefined)?.mcp?.outputSchema;
+}
+
 /**
  * Registers every MCP-enabled procedure of `router` as a tool on `server`.
  * Calls go through tRPC's normal pipeline (middlewares, input and output
  * validation), and errors come back to the client as `isError` results.
+ * Pass `{ outputSchema: false }` to register the tools without advertised
+ * output schemas and structured content.
  */
 export function registerTrpcTools<TRouter extends AnyTRPCRouter>(
   server: McpServer,
   router: TRouter,
   ctx: McpContext<TRouter>,
+  options?: RegisterTrpcToolsOptions,
 ) {
   // A tRPC context is never a function, so a function here is a context factory.
   const createContext =
     typeof ctx === "function" ? (ctx as McpContextFactory<TRouter>) : () => ctx;
 
-  return extractToolsFromProcedures(router).map((tool) =>
-    server.registerTool(
+  return extractToolsFromProcedures(router).map((tool) => {
+    // `meta.mcp.outputSchema` wins over the global option.
+    const outputSchema =
+      tool.outputSchema &&
+      (getOutputSchemaOverride(router, tool.path) ??
+        options?.outputSchema ??
+        true)
+        ? advertise(tool.outputSchema)
+        : undefined;
+
+    return server.registerTool(
       tool.name,
       {
         title: tool.title,
         description: tool.description,
         annotations: tool.annotations,
         inputSchema: advertise(tool.inputSchema),
-        outputSchema: tool.outputSchema && advertise(tool.outputSchema),
+        outputSchema,
       },
       async (args, mcpCtx: ServerContext): Promise<CallToolResult> => {
         const output: unknown = await callTRPCProcedure({
@@ -195,7 +219,7 @@ export function registerTrpcTools<TRouter extends AnyTRPCRouter>(
           ? await tool.transform(output)
           : [{ type: "text" as const, text: JSON.stringify(output ?? null) }];
 
-        if (!tool.outputSchema) return { content };
+        if (!outputSchema) return { content };
 
         // The procedure's `.output()` validator describes an object, and
         // tRPC ran it before returning.
@@ -203,6 +227,6 @@ export function registerTrpcTools<TRouter extends AnyTRPCRouter>(
         const structuredContent = output as Record<string, unknown>;
         return { content, structuredContent };
       },
-    ),
-  );
+    );
+  });
 }
